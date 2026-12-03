@@ -43,9 +43,15 @@ jobs:
             runner: macos-latest
             archive: tar.gz
             bootstrap: |
-              arch -x86_64 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-              arch -x86_64 /usr/local/bin/brew install openssl@3
-              echo "OPENSSL_DIR=$(/usr/local/bin/brew --prefix openssl@3)" >> $GITHUB_ENV
+              OPENSSL_VER=3.5.4
+              PREFIX="$HOME/openssl-x86_64"
+              curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" | tar xz
+              cd "openssl-${OPENSSL_VER}"
+              ./Configure darwin64-x86_64-cc no-shared no-tests --prefix="$PREFIX" --libdir=lib
+              make -j"$(sysctl -n hw.ncpu)"
+              make install_sw
+              echo "OPENSSL_DIR=$PREFIX" >> "$GITHUB_ENV"
+              echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
             binary: cargo
           - target: aarch64-apple-darwin
             runner: macos-latest
