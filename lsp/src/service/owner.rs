@@ -153,6 +153,54 @@ impl PresenceOwner {
         }
     }
 
+    /// Claims the presence for a remaining instance once its owner is gone,
+    /// without a user event. Returns false if a live instance owns it, so of
+    /// several remaining instances exactly one takes over.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record cannot be locked or written; worth trying again.
+    pub fn take_over(&self) -> io::Result<bool> {
+        let has_live_owner = || self.read_live_record().is_some_and(|(_, alive)| alive);
+        if has_live_owner() {
+            return Ok(false);
+        }
+
+        // Check again under the lock: another instance may have been faster.
+        let Some(_lock) = self.lock() else {
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        if has_live_owner() {
+            return Ok(false);
+        }
+
+        let now = unix_ms();
+        let session_ms = self.cached_session().unwrap_or(now);
+        self.write_record(&OwnerRecord {
+            pid: self.pid,
+            claim_ms: now,
+            sent_ms: Some(0),
+            session_ms: Some(session_ms),
+        })?;
+        self.cache_session(session_ms);
+        Ok(true)
+    }
+
+    /// Deletes the record if it names this process, which is about to exit.
+    /// Another instance can take over at once, and the pid cannot be mistaken
+    /// for a live owner if the system reuses it.
+    pub fn resign(&self) {
+        let _lock = self.lock();
+        let is_ours = self
+            .read_live_record()
+            .is_some_and(|(record, _)| record.pid == self.pid);
+        if is_ours {
+            if let Err(e) = fs::remove_file(&self.path) {
+                debug!("Failed to delete the ownership record: {}", e);
+            }
+        }
+    }
+
     /// Returns whether this process may send presence updates: true if the
     /// record names this process, names a process that is no longer alive, or
     /// is missing or unreadable.
@@ -472,6 +520,10 @@ impl PresenceOwner {
         fs::write(&self.path, record.format()).unwrap();
     }
 
+    pub(crate) fn has_record(&self) -> bool {
+        self.path.exists()
+    }
+
     /// Deletes the record and its test directory.
     pub(crate) fn remove_record(&self) {
         let _ = fs::remove_dir_all(self.path.parent().unwrap());
@@ -764,5 +816,46 @@ mod tests {
 
         assert_eq!(read_raw(&new_owner), new_record);
         cleanup(&new_owner);
+    }
+
+    #[test]
+    fn test_only_one_instance_takes_over_from_a_dead_owner() {
+        let path = default_path();
+        let first = PresenceOwner::with_path(path.clone(), std::process::id());
+        let second = PresenceOwner::with_path(path, OTHER_PID);
+        write_raw(&first, &format!("{} 1 1 42\n", dead_test_pid()));
+
+        assert!(first.take_over().unwrap());
+        assert!(!second.take_over().unwrap(), "The first one is alive");
+
+        assert!(first.is_owner());
+        assert!(!second.is_owner());
+        cleanup(&first);
+    }
+
+    #[test]
+    fn test_take_over_keeps_the_session_start() {
+        let owner = test_owner(OTHER_PID);
+        write_raw(&owner, &format!("{} 1 1 42\n", std::process::id()));
+        assert!(!owner.is_owner());
+
+        fs::remove_file(&owner.path).unwrap();
+        assert!(owner.take_over().unwrap());
+
+        assert_eq!(owner.session_start_ms(), 42);
+        cleanup(&owner);
+    }
+
+    #[test]
+    fn test_take_over_needs_no_lock_while_a_live_instance_owns_the_record() {
+        let owner = test_owner(OTHER_PID);
+        assert!(owner.claim());
+        // A directory in place of the lock file: locking always fails.
+        let lock_path = owner.path.with_extension("lock");
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+
+        assert!(!owner.take_over().unwrap());
+        cleanup(&owner);
     }
 }

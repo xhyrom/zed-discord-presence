@@ -84,6 +84,12 @@ impl OwnershipWatch {
         false
     }
 
+    /// Whether the owner this instance gave way to is gone. True on every
+    /// check until this instance or another one becomes the owner.
+    fn lost_the_owner(&self, check: OwnershipCheck) -> bool {
+        !self.was_owner && check.is_owner
+    }
+
     /// Ownership came back before the release ran: keep watching as owner, so
     /// the next loss is detected again.
     fn mark_owner(&mut self) {
@@ -447,9 +453,11 @@ impl PresenceService {
 
     /// Spawns the task that releases this instance's Discord connection when
     /// another instance takes over the presence. While its connection stays
-    /// open, Discord keeps showing its activity and masks the owner's.
+    /// open, Discord keeps showing its activity and masks the owner's. When the
+    /// owner's window closes, one remaining instance takes the presence over.
     pub fn start_ownership_watch(&self) {
         let state = Arc::clone(&self.state);
+        let idle_manager = Arc::clone(&self.idle_manager);
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(OWNERSHIP_CHECK_INTERVAL);
@@ -463,13 +471,48 @@ impl PresenceService {
                     break;
                 }
 
-                if watch.should_release(state.owner.check(), Instant::now())
+                let mut check = state.owner.check();
+                if watch.lost_the_owner(check) {
+                    if !Self::take_over_presence(&state, &idle_manager).await {
+                        continue;
+                    }
+                    check = state.owner.check();
+                }
+
+                if watch.should_release(check, Instant::now())
                     && !Self::release_presence(&state).await
                 {
                     watch.mark_owner();
                 }
             }
         });
+    }
+
+    /// Shows this instance's latest document after the owner is gone, unless
+    /// another instance was faster. Returns false if it should be tried again.
+    async fn take_over_presence(state: &Arc<AppState>, idle_manager: &IdleManager) -> bool {
+        // Without a document there is nothing to show: leave the presence to
+        // an instance that has one, or to the next user event.
+        if state.last_document.lock().await.is_none() {
+            return false;
+        }
+
+        match state.owner.take_over() {
+            Ok(true) => {
+                info!("The owner of the presence is gone, taking over");
+                let doc = state.last_document.lock().await.clone();
+                if let Err(e) = Self::perform_update_internal(state, idle_manager, doc).await {
+                    warn!("Failed to send the presence after taking over: {}", e);
+                }
+                true
+            }
+            // Another instance, or a user event in this one, claimed it first.
+            Ok(false) => true,
+            Err(e) => {
+                debug!("Failed to take over the presence: {}", e);
+                false
+            }
+        }
     }
 
     /// Releases this instance's presence. Returns false, without releasing, if
@@ -522,6 +565,9 @@ impl PresenceService {
                 first_error = Some(error);
             }
         }
+
+        // Last, so the next owner only shows up once this presence is gone.
+        self.state.owner.resign();
 
         if let Some(error) = first_error {
             return Err(error);
@@ -1275,6 +1321,70 @@ mod tests {
             "Idle not rearmed"
         );
         assert!(state.last_document.lock().await.is_none());
+        state.owner.remove_record();
+    }
+
+    /// A non-owner that already has a document, next to a live owner (the
+    /// test process), with its ownership watch running.
+    async fn background_instance_with_a_document() -> (Arc<AppState>, PresenceService) {
+        let state = owned_state();
+        *state.last_document.lock().await = Some(test_doc("a.rs"));
+        state.owner.set_record_owner(std::process::id());
+        let service = start_watch(&state).await;
+        assert!(!state.owner.is_owner());
+        (state, service)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_remaining_instance_shows_its_presence_when_the_owner_dies() {
+        let (capture, _guard) = capture_logs();
+        let (state, _service) = background_instance_with_a_document().await;
+        assert_eq!(capture.count(SEND_ATTEMPT), 0);
+
+        state.owner.set_record_owner(dead_test_pid());
+        tokio::time::sleep(OWNERSHIP_CHECK_INTERVAL * 5).await;
+
+        assert_eq!(
+            capture.count(SEND_ATTEMPT),
+            1,
+            "Sent once, without an event"
+        );
+        state.owner.remove_record();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_remaining_instance_shows_its_presence_when_the_owner_closes() {
+        let (capture, _guard) = capture_logs();
+        let (state, _service) = background_instance_with_a_document().await;
+
+        // A closing owner deletes its record.
+        state.owner.remove_record();
+        tokio::time::sleep(OWNERSHIP_CHECK_INTERVAL * 5).await;
+
+        assert_eq!(capture.count(SEND_ATTEMPT), 1);
+        state.owner.remove_record();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_of_the_owner_gives_up_the_record() {
+        let state = owned_state();
+        let service = PresenceService::new(Arc::clone(&state), PresenceConfig::default());
+
+        service.shutdown().await.unwrap();
+
+        assert!(!state.owner.has_record());
+        state.owner.remove_record();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_of_a_non_owner_keeps_the_record() {
+        let state = owned_state();
+        state.owner.set_record_owner(std::process::id());
+        let service = PresenceService::new(Arc::clone(&state), PresenceConfig::default());
+
+        service.shutdown().await.unwrap();
+
+        assert!(state.owner.has_record());
         state.owner.remove_record();
     }
 }
