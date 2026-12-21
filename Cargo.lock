@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "discord-presence-lsp"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "discord-rich-presence",
  "git2",
