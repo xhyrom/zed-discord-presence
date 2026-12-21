@@ -41,6 +41,10 @@ const INITIAL_DELAY_MS: u64 = 500;
 const MAX_DELAY_MS: u64 = 10_000;
 /// Upper bound for opening the IPC pipe and completing the handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for waiting on the client lock. A handshake that outlived
+/// `CONNECT_TIMEOUT` keeps holding the lock until it returns, so no caller may
+/// wait for it without a bound.
+const CLIENT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// An identical activity is skipped while its last send is younger than this.
 /// Once older, it is sent again to re-assert the presence (e.g. after a Discord
 /// restart) and to surface a broken pipe through the failed write.
@@ -165,6 +169,17 @@ impl SendGate {
 /// Locks the send gate, recovering the state if a previous holder panicked.
 fn lock_gate(gate: &StdMutex<SendGate>) -> StdMutexGuard<'_, SendGate> {
     gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Locks the IPC client, giving up after `CLIENT_LOCK_TIMEOUT`.
+async fn lock_client(client: &Mutex<DiscordIpcClient>) -> Result<MutexGuard<'_, DiscordIpcClient>> {
+    tokio::time::timeout(CLIENT_LOCK_TIMEOUT, client.lock())
+        .await
+        .map_err(|_| {
+            crate::error::PresenceError::Discord(format!(
+                "Timed out waiting for the Discord IPC client after {CLIENT_LOCK_TIMEOUT:?}"
+            ))
+        })
 }
 
 #[derive(Debug)]
@@ -355,7 +370,7 @@ impl Discord {
             crate::error::PresenceError::Discord("Discord client not initialized".to_string())
         })?;
 
-        Ok(client.lock().await)
+        lock_client(client).await
     }
 
     #[instrument(skip(self))]
@@ -425,7 +440,10 @@ impl Discord {
             Some(_) => "immediate",
         };
 
-        let mut client = self.get_client().await?;
+        let mut client = self.get_client().await.inspect_err(|_| {
+            // A stuck client needs a reconnect before the next send.
+            self.connected.store(false, Ordering::SeqCst);
+        })?;
         Self::send_activity(&mut client, &activity, self.start_timestamp, path).inspect_err(
             |_| {
                 // Mark as disconnected so next attempt will reconnect
@@ -528,10 +546,13 @@ impl Discord {
                     return;
                 };
 
-                let mut client = client.lock().await;
-                if let Err(e) =
-                    Self::send_activity(&mut client, &activity, start_timestamp, "deferred")
-                {
+                let sent = match lock_client(client).await {
+                    Ok(mut client) => {
+                        Self::send_activity(&mut client, &activity, start_timestamp, "deferred")
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = sent {
                     warn!(
                         "Deferred activity update failed, marking as disconnected: {}",
                         e
@@ -542,7 +563,6 @@ impl Discord {
                     state.end_flush();
                     return;
                 }
-                drop(client);
                 debug!("Deferred Discord activity sent");
 
                 let next = {
@@ -824,5 +844,75 @@ mod tests {
         assert!(error.to_string().contains("Timed out"));
         assert!(!discord.is_connected());
         drop(stuck_handshake);
+    }
+
+    /// Runs `future`, failing the test instead of hanging if it never ends.
+    async fn without_hanging<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(60), future)
+            .await
+            .expect("waited forever for the Discord client lock")
+    }
+
+    /// A client whose lock is held, like during a handshake that never returns.
+    async fn discord_with_stuck_client() -> (Discord, tokio::sync::OwnedMutexGuard<DiscordIpcClient>)
+    {
+        let mut discord = Discord::new(shutdown_signal(false));
+        discord.create_client("0").unwrap();
+        let client = Arc::clone(discord.client.as_ref().unwrap());
+        let stuck_handshake = client.lock_owned().await;
+        (discord, stuck_handshake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_kill_gives_up_while_the_client_is_stuck() {
+        let (discord, _stuck_handshake) = discord_with_stuck_client().await;
+
+        let error = without_hanging(discord.kill()).await.unwrap_err();
+
+        assert!(error.to_string().contains("Timed out"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_clear_activity_gives_up_while_the_client_is_stuck() {
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
+
+        let error = without_hanging(discord.clear_activity()).await.unwrap_err();
+
+        assert!(error.to_string().contains("Timed out"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_change_activity_gives_up_while_the_client_is_stuck() {
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
+        let (fields, git_remote_url) = activity_with_state("coding");
+
+        let error = without_hanging(discord.change_activity(fields, git_remote_url))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("Timed out"));
+        assert!(!discord.is_connected());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_deferred_send_gives_up_while_the_client_is_stuck() {
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
+        discord.set_connected_for_test(true);
+        lock_gate(&discord.send_gate).record_sent(activity_with_state("first"), Instant::now());
+
+        let (fields, git_remote_url) = activity_with_state("second");
+        assert!(discord
+            .change_activity(fields, git_remote_url)
+            .await
+            .is_ok());
+
+        // Well past the flush and every bounded wait that follows it.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        assert!(
+            lock_gate(&discord.send_gate).flush_at.is_none(),
+            "The deferred send must end instead of waiting for the lock"
+        );
+        assert!(!discord.is_connected());
     }
 }
