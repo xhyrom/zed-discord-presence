@@ -49,10 +49,12 @@ const CLIENT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Once older, it is sent again to re-assert the presence (e.g. after a Discord
 /// restart) and to surface a broken pipe through the failed write.
 const REASSERT_INTERVAL: Duration = Duration::from_secs(20);
-/// Minimum gap between two activity sends, matching the 2 s update throttle.
-/// Discord documents 5 updates per 20 seconds for the Game SDK (the RPC docs
-/// give no figure); identical activity is skipped, so only changing content
-/// can reach one write per 2 s.
+/// Minimum gap between two activity sends. Editor updates are already spaced
+/// by the 4 s update throttle (`PresenceConfig::update_throttle`), which keeps
+/// them within the 5 updates per 20 seconds Discord documents for the Game
+/// SDK. This shorter gap only guards sends outside that throttle (idle action,
+/// resend after connecting), and leaves the throttled ones room so they are
+/// never deferred.
 const MIN_SEND_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Activity fields plus the optional repository URL shown as a button.
@@ -779,6 +781,26 @@ mod tests {
         tokio::time::advance(MIN_SEND_INTERVAL.saturating_sub(Duration::from_secs(1))).await;
 
         assert_eq!(gate.take_pending(Instant::now()), Some(third));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_updates_one_throttle_window_apart_are_never_deferred() {
+        let throttle = crate::config::PresenceConfig::default().update_throttle;
+        let mut gate = SendGate::default();
+        let first = activity_with_state("first");
+        let dispatched = Instant::now();
+
+        assert_eq!(gate.decide(&first, dispatched), SendDecision::Send);
+        // The send time is taken after the write, which can lag the dispatch.
+        gate.record_sent(first, dispatched + Duration::from_millis(500));
+
+        tokio::time::advance(throttle).await;
+
+        assert_eq!(
+            gate.decide(&activity_with_state("second"), Instant::now()),
+            SendDecision::Send,
+            "A throttled update must go out directly, not through the deferred send"
+        );
     }
 
     #[tokio::test(start_paused = true)]
