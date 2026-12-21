@@ -14,8 +14,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex as StdMutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::debug;
+
+/// How often to try to lock the record, and how long to wait in between. The
+/// lock is only held for one small read and write, so this is ample, and it
+/// bounds the wait should an instance be suspended while holding it.
+const LOCK_ATTEMPTS: u32 = 50;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(2);
 
 /// Contents of the ownership record.
 ///
@@ -102,6 +108,8 @@ impl PresenceOwner {
     /// this process already owns the record, so `claim_ms` keeps the moment
     /// ownership was acquired.
     pub fn claim(&self) -> bool {
+        // A user event must win even if the lock is unavailable.
+        let _lock = self.lock();
         let live = self.read_live_record();
         if live.is_some_and(|(record, _)| record.pid == self.pid) {
             return false;
@@ -174,12 +182,24 @@ impl PresenceOwner {
     /// first send after acquiring ownership is written: that is all a previous
     /// owner waits for before clearing its own activity.
     pub fn mark_sent(&self) {
-        let Some((record, _)) = self.read_live_record() else {
-            return;
+        let needs_mark = || {
+            self.read_live_record()
+                .map(|(record, _)| record)
+                .filter(|record| record.pid == self.pid && !record.owner_has_sent())
         };
-        if record.pid != self.pid || record.owner_has_sent() {
+        if needs_mark().is_none() {
             return;
         }
+
+        // Read again under the lock: writing back a record read earlier would
+        // undo a claim made by another instance in the meantime. Without the
+        // lock, the previous owner clears after its fallback timeout instead.
+        let Some(_lock) = self.lock() else {
+            return;
+        };
+        let Some(record) = needs_mark() else {
+            return;
+        };
 
         // Never earlier than the claim, even if the clock went backwards.
         let sent = OwnerRecord {
@@ -232,6 +252,27 @@ impl PresenceOwner {
             .session_ms
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(session_ms);
+    }
+
+    /// Locks the record against updates by other instances until the returned
+    /// file is dropped. Readers need no lock, as writes are atomic. Returns
+    /// `None` if the lock stays busy or cannot be used.
+    fn lock(&self) -> Option<fs::File> {
+        create_private_dir(self.path.parent()?).ok()?;
+        let file = fs::File::create(self.path.with_extension("lock")).ok()?;
+
+        for _ in 0..LOCK_ATTEMPTS {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
+                Err(fs::TryLockError::Error(e)) => {
+                    debug!("Failed to lock the ownership record: {}", e);
+                    return None;
+                }
+            }
+        }
+        debug!("The ownership record stayed locked by another instance");
+        None
     }
 
     /// Writes the record atomically (temp file + rename), so readers never
@@ -696,5 +737,32 @@ mod tests {
     #[test]
     fn test_pid_zero_is_not_alive() {
         assert!(!process_alive(0));
+    }
+
+    #[test]
+    fn test_mark_sent_does_not_undo_a_concurrent_claim() {
+        let path = default_path();
+        let old_owner = PresenceOwner::with_path(path.clone(), OTHER_PID);
+        assert!(old_owner.claim());
+        let claimed = read_raw(&old_owner);
+
+        // Another instance holds the record lock while it claims.
+        let lock = fs::File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        let marking = std::thread::spawn(move || old_owner.mark_sent());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let new_owner = PresenceOwner::with_path(path, std::process::id());
+        assert_eq!(
+            read_raw(&new_owner),
+            claimed,
+            "mark_sent must not write during another instance's update"
+        );
+        let new_record = format!("{} 5 0 1\n", std::process::id());
+        write_raw(&new_owner, &new_record);
+        drop(lock);
+        marking.join().unwrap();
+
+        assert_eq!(read_raw(&new_owner), new_record);
+        cleanup(&new_owner);
     }
 }
