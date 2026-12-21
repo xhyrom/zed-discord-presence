@@ -521,6 +521,40 @@ impl Discord {
         Ok(())
     }
 
+    /// Opens a new IPC connection on `client` and sends `activity` on it. Runs
+    /// on the blocking pool and is bounded like `connect`, lock wait included.
+    async fn reconnect_and_send(
+        client: Arc<Mutex<DiscordIpcClient>>,
+        activity: ActivityKey,
+        start_timestamp: Duration,
+    ) -> Result<()> {
+        let attempt = tokio::time::timeout(CONNECT_TIMEOUT, async move {
+            let mut client = client.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                // The old socket is already broken, so closing it may fail.
+                let _ = client.close();
+                client.connect().map_err(|e| {
+                    crate::error::PresenceError::Discord(format!(
+                        "Failed to reconnect to Discord IPC: {e}"
+                    ))
+                })?;
+                Self::send_activity(&mut client, &activity, start_timestamp, "deferred-retry")
+            })
+            .await
+        })
+        .await;
+
+        match attempt {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(crate::error::PresenceError::Discord(format!(
+                "Discord IPC reconnect task failed: {e}"
+            ))),
+            Err(_) => Err(crate::error::PresenceError::Discord(format!(
+                "Timed out reconnecting to Discord IPC after {CONNECT_TIMEOUT:?}"
+            ))),
+        }
+    }
+
     /// Spawns the task that sends the pending activity once the minimum send
     /// interval has passed, repeating while new activities keep being queued.
     fn schedule_flush(&self, flush_at: Instant) {
@@ -555,15 +589,26 @@ impl Discord {
                     Err(e) => Err(e),
                 };
                 if let Err(e) = sent {
-                    warn!(
-                        "Deferred activity update failed, marking as disconnected: {}",
-                        e
-                    );
+                    // No later event may come to resend it (e.g. the user's last
+                    // switch before going quiet, right after Discord restarted),
+                    // so reconnect and retry once here.
+                    warn!("Deferred activity update failed, reconnecting: {}", e);
                     connected.store(false, Ordering::SeqCst);
-                    let mut state = lock_gate(&gate);
-                    state.forget_last_activity();
-                    state.end_flush();
-                    return;
+                    let retried = Self::reconnect_and_send(
+                        Arc::clone(client),
+                        activity.clone(),
+                        start_timestamp,
+                    )
+                    .await;
+                    if let Err(e) = retried {
+                        warn!("Deferred activity update failed after reconnecting: {}", e);
+                        let mut state = lock_gate(&gate);
+                        state.forget_last_activity();
+                        state.end_flush();
+                        return;
+                    }
+                    connected.store(true, Ordering::SeqCst);
+                    info!("Reconnected to Discord IPC for a deferred activity update");
                 }
                 debug!("Deferred Discord activity sent");
 
@@ -914,6 +959,103 @@ mod tests {
 
         assert!(error.to_string().contains("Timed out"));
         assert!(!discord.is_connected());
+    }
+
+    /// Minimal stand-in for the Discord IPC socket.
+    #[cfg(unix)]
+    mod fake_discord {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::path::{Path, PathBuf};
+
+        /// Directory holding the fake socket. The crate finds it through
+        /// `XDG_RUNTIME_DIR`; no other test opens an IPC connection.
+        pub fn use_fake_socket_dir() -> PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("discord-presence-ipc-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            dir
+        }
+
+        pub fn listen(dir: &Path) -> UnixListener {
+            let path = dir.join("discord-ipc-0");
+            let _ = std::fs::remove_file(&path);
+            UnixListener::bind(path).unwrap()
+        }
+
+        fn read_frame(stream: &mut UnixStream) -> std::io::Result<serde_json::Value> {
+            let mut header = [0u8; 8];
+            stream.read_exact(&mut header)?;
+            let length = u32::from_le_bytes(header[4..].try_into().unwrap());
+            let mut payload = vec![0u8; length as usize];
+            stream.read_exact(&mut payload)?;
+            Ok(serde_json::from_slice(&payload).unwrap())
+        }
+
+        /// Accepts one client and answers its handshake.
+        pub fn accept(listener: &UnixListener) -> UnixStream {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_frame(&mut stream).unwrap();
+            let reply = br#"{"cmd":"DISPATCH","evt":"READY"}"#;
+            let mut frame = 1u32.to_le_bytes().to_vec();
+            frame.extend_from_slice(&u32::try_from(reply.len()).unwrap().to_le_bytes());
+            frame.extend_from_slice(reply);
+            stream.write_all(&frame).unwrap();
+            stream
+        }
+
+        /// State of the next activity the client sends on `stream`.
+        pub fn next_activity_state(stream: &mut UnixStream) -> Option<String> {
+            let frame = read_frame(stream).ok()?;
+            frame["args"]["activity"]["state"]
+                .as_str()
+                .map(str::to_string)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_deferred_send_reconnects_after_discord_restarted() {
+        let dir = fake_discord::use_fake_socket_dir();
+        let mut discord = Discord::new(shutdown_signal(false));
+        discord.create_client("0").unwrap();
+
+        // Connect to the first Discord instance, which then quits.
+        let first_discord = fake_discord::listen(&dir);
+        let accepted = std::thread::spawn(move || fake_discord::accept(&first_discord));
+        discord.connect().await.unwrap();
+        drop(accepted.join().unwrap());
+
+        // Discord comes back on the same socket path.
+        let restarted_discord = fake_discord::listen(&dir);
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stream = fake_discord::accept(&restarted_discord);
+            let _ = received_tx.send(fake_discord::next_activity_state(&mut stream));
+        });
+
+        // Too soon after the previous send, so it goes through the deferred send,
+        // whose first write hits the closed socket.
+        lock_gate(&discord.send_gate).record_sent(activity_with_state("first"), Instant::now());
+        let (fields, git_remote_url) = activity_with_state("second");
+        discord
+            .change_activity(fields, git_remote_url)
+            .await
+            .unwrap();
+
+        let received = tokio::task::spawn_blocking(move || {
+            received_rx.recv_timeout(MIN_SEND_INTERVAL + Duration::from_secs(10))
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            received.ok().flatten().as_deref(),
+            Some("second"),
+            "The deferred activity must reach the restarted Discord"
+        );
     }
 
     #[tokio::test(start_paused = true)]
