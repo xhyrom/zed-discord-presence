@@ -2,15 +2,17 @@
 //!
 //! Zed starts one server per worktree, and each one has its own Discord IPC
 //! connection. The instance that saw the most recent user event records
-//! itself in a small file under the OS temp directory; the others stay quiet.
+//! itself in a small file in a directory private to the user (see
+//! `record_dir`); the others stay quiet.
 //! The record also says when the owner first sent after claiming, so the
 //! previous owner can wait for it before clearing, and holds a session start
 //! shared by all instances, so the elapsed timer survives handovers.
 //! Every failure fails open: an IO error never blocks the presence.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::debug;
@@ -204,6 +206,11 @@ impl PresenceOwner {
     /// Reads the record and whether its owner is this process or still alive.
     /// The session of a live record is cached, so it outlives its owner.
     fn read_live_record(&self) -> Option<(OwnerRecord, bool)> {
+        // Anyone could have written a record in a directory that is not
+        // private, so it counts as missing.
+        if !is_private_dir(self.path.parent()?) {
+            return None;
+        }
         let record = OwnerRecord::parse(&fs::read_to_string(&self.path).ok()?)?;
         let alive = record.pid == self.pid || process_alive(record.pid);
 
@@ -231,7 +238,7 @@ impl PresenceOwner {
     /// observe a partial record.
     fn write_record(&self, record: &OwnerRecord) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+            create_private_dir(dir)?;
         }
 
         let tmp_path = self.path.with_extension(format!("{}.tmp", self.pid));
@@ -256,9 +263,75 @@ fn unix_ms() -> u64 {
 
 #[cfg(not(test))]
 fn default_path() -> PathBuf {
-    std::env::temp_dir()
-        .join("discord-presence-lsp")
-        .join("owner")
+    record_dir(|key| std::env::var_os(key)).join("owner")
+}
+
+/// Directory of the ownership record. It must be the same for every instance
+/// of a user and out of reach of other users, who could otherwise block the
+/// presence with a record of their own or plant symlinks. That rules out a
+/// fixed name in `/tmp`, and `TMPDIR` can differ per project (e.g. direnv).
+#[cfg(unix)]
+fn record_dir(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    const NAME: &str = "discord-presence-lsp";
+
+    let absolute = |key| env(key).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    absolute("XDG_RUNTIME_DIR")
+        .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
+        .map_or_else(
+            || std::env::temp_dir().join(format!("{NAME}-{}", current_uid())),
+            |dir| dir.join(NAME),
+        )
+}
+
+/// Directory of the ownership record. The temp directory is already per user.
+#[cfg(not(unix))]
+#[cfg_attr(test, allow(dead_code))]
+fn record_dir(_env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    std::env::temp_dir().join("discord-presence-lsp")
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+
+    // SAFETY: takes no arguments, touches no memory and always succeeds.
+    unsafe { geteuid() }
+}
+
+/// Creates the record directory, and fails if an existing one is not private.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+
+    if is_private_dir(dir) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not private to this user", dir.display()),
+        ))
+    }
+}
+
+/// Whether `dir` is a real directory (not a symlink) that belongs to this user
+/// and that nobody else can write to.
+#[cfg(unix)]
+fn is_private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::symlink_metadata(dir).is_ok_and(|metadata| {
+        metadata.is_dir() && metadata.uid() == current_uid() && metadata.mode() & 0o022 == 0
+    })
+}
+
+#[cfg(not(unix))]
+fn is_private_dir(dir: &Path) -> bool {
+    dir.is_dir()
 }
 
 /// Tests get a fresh, never-written path, so they neither read nor change the
@@ -311,22 +384,19 @@ fn process_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    const EPERM: i32 = 1;
-
     extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
 
-    let Ok(pid) = i32::try_from(pid) else {
+    // Pid 0 would address this process's own group and always succeed.
+    let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else {
         return false;
     };
 
+    // Instances sharing a record belong to the same user, so "permission
+    // denied" means the pid was reused by someone else's process: not alive.
     // SAFETY: signal 0 sends nothing; it only checks that the process exists.
-    if unsafe { kill(pid, 0) } == 0 {
-        return true;
-    }
-    // Permission denied means the process exists but belongs to someone else.
-    io::Error::last_os_error().raw_os_error() == Some(EPERM)
+    unsafe { kill(pid, 0) == 0 }
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -345,7 +415,7 @@ impl PresenceOwner {
     /// Overwrites the record in the old `<pid> <claim_ms>` format, as if an
     /// older version with `pid` had claimed it.
     pub(crate) fn set_record_owner(&self, pid: u32) {
-        fs::create_dir_all(self.path.parent().unwrap()).unwrap();
+        create_private_dir(self.path.parent().unwrap()).unwrap();
         fs::write(&self.path, format!("{pid} 0\n")).unwrap();
     }
 
@@ -357,7 +427,7 @@ impl PresenceOwner {
             sent_ms: Some(sent_ms),
             session_ms: None,
         };
-        fs::create_dir_all(self.path.parent().unwrap()).unwrap();
+        create_private_dir(self.path.parent().unwrap()).unwrap();
         fs::write(&self.path, record.format()).unwrap();
     }
 
@@ -395,7 +465,7 @@ mod tests {
     }
 
     fn write_raw(owner: &PresenceOwner, contents: &str) {
-        fs::create_dir_all(owner.path.parent().unwrap()).unwrap();
+        create_private_dir(owner.path.parent().unwrap()).unwrap();
         fs::write(&owner.path, contents).unwrap();
     }
 
@@ -555,5 +625,76 @@ mod tests {
 
         assert_eq!(owner.session_start_ms(), 42);
         cleanup(&owner);
+    }
+
+    #[cfg(unix)]
+    fn env_with(vars: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_record_dir_belongs_to_the_user() {
+        let runtime = env_with(&[("XDG_RUNTIME_DIR", "/run/user/7"), ("HOME", "/home/u")]);
+        assert_eq!(
+            record_dir(runtime),
+            PathBuf::from("/run/user/7/discord-presence-lsp")
+        );
+
+        let home = env_with(&[("HOME", "/home/u")]);
+        assert_eq!(
+            record_dir(home),
+            PathBuf::from("/home/u/.cache/discord-presence-lsp")
+        );
+
+        // Without either, the name in the shared temp dir is still per user.
+        assert_ne!(
+            record_dir(env_with(&[])),
+            std::env::temp_dir().join("discord-presence-lsp")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_record_in_a_directory_others_can_write_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = test_owner(OTHER_PID);
+        write_raw(&owner, &format!("{} 1 1 1\n", std::process::id()));
+        assert!(!owner.is_owner(), "A private directory is trusted");
+
+        let dir = owner.path.parent().unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert!(owner.is_owner(), "Anyone could have written this record");
+        assert!(!owner.claim(), "Nothing may be written there either");
+        cleanup(&owner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_record_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = test_owner(OTHER_PID);
+        assert!(owner.claim());
+
+        let mode = fs::metadata(owner.path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        cleanup(&owner);
+    }
+
+    /// Signal 0 to pid 0 reaches the caller's own process group, so it would
+    /// always succeed.
+    #[test]
+    fn test_pid_zero_is_not_alive() {
+        assert!(!process_alive(0));
     }
 }
