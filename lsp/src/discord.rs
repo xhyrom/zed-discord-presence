@@ -41,14 +41,20 @@ const INITIAL_DELAY_MS: u64 = 500;
 const MAX_DELAY_MS: u64 = 10_000;
 /// Upper bound for opening the IPC pipe and completing the handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for waiting on the client lock. A handshake that outlived
+/// `CONNECT_TIMEOUT` keeps holding the lock until it returns, so no caller may
+/// wait for it without a bound.
+const CLIENT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// An identical activity is skipped while its last send is younger than this.
 /// Once older, it is sent again to re-assert the presence (e.g. after a Discord
 /// restart) and to surface a broken pipe through the failed write.
 const REASSERT_INTERVAL: Duration = Duration::from_secs(20);
-/// Minimum gap between two activity sends, matching the 2 s update throttle.
-/// Discord documents 5 updates per 20 seconds for the Game SDK (the RPC docs
-/// give no figure); identical activity is skipped, so only changing content
-/// can reach one write per 2 s.
+/// Minimum gap between two activity sends. Editor updates are already spaced
+/// by the 4 s update throttle (`PresenceConfig::update_throttle`), which keeps
+/// them within the 5 updates per 20 seconds Discord documents for the Game
+/// SDK. This shorter gap only guards sends outside that throttle (idle action,
+/// resend after connecting), and leaves the throttled ones room so they are
+/// never deferred.
 const MIN_SEND_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Activity fields plus the optional repository URL shown as a button.
@@ -165,6 +171,17 @@ impl SendGate {
 /// Locks the send gate, recovering the state if a previous holder panicked.
 fn lock_gate(gate: &StdMutex<SendGate>) -> StdMutexGuard<'_, SendGate> {
     gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Locks the IPC client, giving up after `CLIENT_LOCK_TIMEOUT`.
+async fn lock_client(client: &Mutex<DiscordIpcClient>) -> Result<MutexGuard<'_, DiscordIpcClient>> {
+    tokio::time::timeout(CLIENT_LOCK_TIMEOUT, client.lock())
+        .await
+        .map_err(|_| {
+            crate::error::PresenceError::Discord(format!(
+                "Timed out waiting for the Discord IPC client after {CLIENT_LOCK_TIMEOUT:?}"
+            ))
+        })
 }
 
 #[derive(Debug)]
@@ -380,7 +397,7 @@ impl Discord {
             crate::error::PresenceError::Discord("Discord client not initialized".to_string())
         })?;
 
-        Ok(client.lock().await)
+        lock_client(client).await
     }
 
     #[instrument(skip(self))]
@@ -451,7 +468,10 @@ impl Discord {
             Some(_) => "immediate",
         };
 
-        let mut client = self.get_client().await?;
+        let mut client = self.get_client().await.inspect_err(|_| {
+            // A stuck client needs a reconnect before the next send.
+            self.connected.store(false, Ordering::SeqCst);
+        })?;
         let start_timestamp = Self::current_start(&self.start_ms);
         Self::send_activity(&mut client, &activity, start_timestamp, path).inspect_err(|_| {
             // Mark as disconnected so next attempt will reconnect
@@ -531,6 +551,40 @@ impl Discord {
         Ok(())
     }
 
+    /// Opens a new IPC connection on `client` and sends `activity` on it. Runs
+    /// on the blocking pool and is bounded like `connect`, lock wait included.
+    async fn reconnect_and_send(
+        client: Arc<Mutex<DiscordIpcClient>>,
+        activity: ActivityKey,
+        start_timestamp: Duration,
+    ) -> Result<()> {
+        let attempt = tokio::time::timeout(CONNECT_TIMEOUT, async move {
+            let mut client = client.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                // The old socket is already broken, so closing it may fail.
+                let _ = client.close();
+                client.connect().map_err(|e| {
+                    crate::error::PresenceError::Discord(format!(
+                        "Failed to reconnect to Discord IPC: {e}"
+                    ))
+                })?;
+                Self::send_activity(&mut client, &activity, start_timestamp, "deferred-retry")
+            })
+            .await
+        })
+        .await;
+
+        match attempt {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(crate::error::PresenceError::Discord(format!(
+                "Discord IPC reconnect task failed: {e}"
+            ))),
+            Err(_) => Err(crate::error::PresenceError::Discord(format!(
+                "Timed out reconnecting to Discord IPC after {CONNECT_TIMEOUT:?}"
+            ))),
+        }
+    }
+
     /// Spawns the task that sends the pending activity once the minimum send
     /// interval has passed, repeating while new activities keep being queued.
     fn schedule_flush(&self, flush_at: Instant) {
@@ -567,21 +621,34 @@ impl Discord {
                     std::process::id()
                 );
 
-                let mut client = client.lock().await;
-                if let Err(e) =
-                    Self::send_activity(&mut client, &activity, start_timestamp, "deferred")
-                {
-                    warn!(
-                        "Deferred activity update failed, marking as disconnected: {}",
-                        e
-                    );
+                let sent = match lock_client(client).await {
+                    Ok(mut client) => {
+                        Self::send_activity(&mut client, &activity, start_timestamp, "deferred")
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = sent {
+                    // No later event may come to resend it (e.g. the user's last
+                    // switch before going quiet, right after Discord restarted),
+                    // so reconnect and retry once here.
+                    warn!("Deferred activity update failed, reconnecting: {}", e);
                     connected.store(false, Ordering::SeqCst);
-                    let mut state = lock_gate(&gate);
-                    state.forget_last_activity();
-                    state.end_flush();
-                    return;
+                    let retried = Self::reconnect_and_send(
+                        Arc::clone(client),
+                        activity.clone(),
+                        start_timestamp,
+                    )
+                    .await;
+                    if let Err(e) = retried {
+                        warn!("Deferred activity update failed after reconnecting: {}", e);
+                        let mut state = lock_gate(&gate);
+                        state.forget_last_activity();
+                        state.end_flush();
+                        return;
+                    }
+                    connected.store(true, Ordering::SeqCst);
+                    info!("Reconnected to Discord IPC for a deferred activity update");
                 }
-                drop(client);
                 debug!("Deferred Discord activity sent");
 
                 let next = {
@@ -852,6 +919,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_updates_one_throttle_window_apart_are_never_deferred() {
+        let throttle = crate::config::PresenceConfig::default().update_throttle;
+        let mut gate = SendGate::default();
+        let first = activity_with_state("first");
+        let dispatched = Instant::now();
+
+        assert_eq!(gate.decide(&first, dispatched), SendDecision::Send);
+        // The send time is taken after the write, which can lag the dispatch.
+        gate.record_sent(first, dispatched + Duration::from_millis(500));
+
+        tokio::time::advance(throttle).await;
+
+        assert_eq!(
+            gate.decide(&activity_with_state("second"), Instant::now()),
+            SendDecision::Send,
+            "A throttled update must go out directly, not through the deferred send"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_change_activity_defers_send_and_flush_drains_pending() {
         let mut discord = Discord::new(shutdown_signal(false));
         lock_gate(&discord.send_gate).record_sent(activity_with_state("first"), Instant::now());
@@ -1012,10 +1099,9 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let mut discord = Discord::new(shutdown_signal(false));
-        // An unconnected client: the deferred send reaches the write, which
-        // then fails without touching a real pipe.
-        discord.create_client("0").unwrap();
+        // A stuck client: the deferred send runs, but neither its write nor its
+        // reconnect can reach a real Discord.
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
         lock_gate(&discord.send_gate).record_sent(activity_with_state("first"), Instant::now());
 
         discord.set_start_timestamp(Duration::from_millis(1_000));
@@ -1036,5 +1122,172 @@ mod tests {
             "{output}"
         );
         assert!(!output.contains("timestamps.start=1000"), "{output}");
+    }
+
+    /// Runs `future`, failing the test instead of hanging if it never ends.
+    async fn without_hanging<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(60), future)
+            .await
+            .expect("waited forever for the Discord client lock")
+    }
+
+    /// A client whose lock is held, like during a handshake that never returns.
+    async fn discord_with_stuck_client() -> (Discord, tokio::sync::OwnedMutexGuard<DiscordIpcClient>)
+    {
+        let mut discord = Discord::new(shutdown_signal(false));
+        discord.create_client("0").unwrap();
+        let client = Arc::clone(discord.client.as_ref().unwrap());
+        let stuck_handshake = client.lock_owned().await;
+        (discord, stuck_handshake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_kill_gives_up_while_the_client_is_stuck() {
+        let (discord, _stuck_handshake) = discord_with_stuck_client().await;
+
+        let error = without_hanging(discord.kill()).await.unwrap_err();
+
+        assert!(error.to_string().contains("Timed out"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_clear_activity_gives_up_while_the_client_is_stuck() {
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
+
+        let error = without_hanging(discord.clear_activity()).await.unwrap_err();
+
+        assert!(error.to_string().contains("Timed out"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_change_activity_gives_up_while_the_client_is_stuck() {
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
+        let (fields, git_remote_url) = activity_with_state("coding");
+
+        let error = without_hanging(discord.change_activity(fields, git_remote_url))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("Timed out"));
+        assert!(!discord.is_connected());
+    }
+
+    /// Minimal stand-in for the Discord IPC socket.
+    #[cfg(unix)]
+    mod fake_discord {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::path::{Path, PathBuf};
+
+        /// Directory holding the fake socket. The crate finds it through
+        /// `XDG_RUNTIME_DIR`; no other test opens an IPC connection.
+        pub fn use_fake_socket_dir() -> PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("discord-presence-ipc-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            dir
+        }
+
+        pub fn listen(dir: &Path) -> UnixListener {
+            let path = dir.join("discord-ipc-0");
+            let _ = std::fs::remove_file(&path);
+            UnixListener::bind(path).unwrap()
+        }
+
+        fn read_frame(stream: &mut UnixStream) -> std::io::Result<serde_json::Value> {
+            let mut header = [0u8; 8];
+            stream.read_exact(&mut header)?;
+            let length = u32::from_le_bytes(header[4..].try_into().unwrap());
+            let mut payload = vec![0u8; length as usize];
+            stream.read_exact(&mut payload)?;
+            Ok(serde_json::from_slice(&payload).unwrap())
+        }
+
+        /// Accepts one client and answers its handshake.
+        pub fn accept(listener: &UnixListener) -> UnixStream {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_frame(&mut stream).unwrap();
+            let reply = br#"{"cmd":"DISPATCH","evt":"READY"}"#;
+            let mut frame = 1u32.to_le_bytes().to_vec();
+            frame.extend_from_slice(&u32::try_from(reply.len()).unwrap().to_le_bytes());
+            frame.extend_from_slice(reply);
+            stream.write_all(&frame).unwrap();
+            stream
+        }
+
+        /// State of the next activity the client sends on `stream`.
+        pub fn next_activity_state(stream: &mut UnixStream) -> Option<String> {
+            let frame = read_frame(stream).ok()?;
+            frame["args"]["activity"]["state"]
+                .as_str()
+                .map(str::to_string)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_deferred_send_reconnects_after_discord_restarted() {
+        let dir = fake_discord::use_fake_socket_dir();
+        let mut discord = Discord::new(shutdown_signal(false));
+        discord.create_client("0").unwrap();
+
+        // Connect to the first Discord instance, which then quits.
+        let first_discord = fake_discord::listen(&dir);
+        let accepted = std::thread::spawn(move || fake_discord::accept(&first_discord));
+        discord.connect().await.unwrap();
+        drop(accepted.join().unwrap());
+
+        // Discord comes back on the same socket path.
+        let restarted_discord = fake_discord::listen(&dir);
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stream = fake_discord::accept(&restarted_discord);
+            let _ = received_tx.send(fake_discord::next_activity_state(&mut stream));
+        });
+
+        // Too soon after the previous send, so it goes through the deferred send,
+        // whose first write hits the closed socket.
+        lock_gate(&discord.send_gate).record_sent(activity_with_state("first"), Instant::now());
+        let (fields, git_remote_url) = activity_with_state("second");
+        discord
+            .change_activity(fields, git_remote_url)
+            .await
+            .unwrap();
+
+        let received = tokio::task::spawn_blocking(move || {
+            received_rx.recv_timeout(MIN_SEND_INTERVAL + Duration::from_secs(10))
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            received.ok().flatten().as_deref(),
+            Some("second"),
+            "The deferred activity must reach the restarted Discord"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_deferred_send_gives_up_while_the_client_is_stuck() {
+        let (mut discord, _stuck_handshake) = discord_with_stuck_client().await;
+        discord.set_connected_for_test(true);
+        lock_gate(&discord.send_gate).record_sent(activity_with_state("first"), Instant::now());
+
+        let (fields, git_remote_url) = activity_with_state("second");
+        assert!(discord
+            .change_activity(fields, git_remote_url)
+            .await
+            .is_ok());
+
+        // Well past the flush and every bounded wait that follows it.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        assert!(
+            lock_gate(&discord.send_gate).flush_at.is_none(),
+            "The deferred send must end instead of waiting for the lock"
+        );
+        assert!(!discord.is_connected());
     }
 }

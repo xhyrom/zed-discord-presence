@@ -550,6 +550,19 @@ mod tests {
         }
     }
 
+    /// Default throttle window, plus a margin to get past its end.
+    fn past_throttle_window() -> Duration {
+        PresenceConfig::default().update_throttle + Duration::from_millis(500)
+    }
+
+    #[test]
+    fn test_default_throttle_stays_within_discord_rate_limit() {
+        // Discord documents at most 5 activity updates per 20 s.
+        let discord_min_gap = Duration::from_secs(20) / 5;
+
+        assert!(PresenceConfig::default().update_throttle >= discord_min_gap);
+    }
+
     #[tokio::test]
     async fn test_shutdown_cancels_idle_timeout_and_marks_state() {
         let state = Arc::new(AppState::new());
@@ -598,12 +611,11 @@ mod tests {
             let url = Url::from_file_path(&file_path).unwrap();
             let doc = Document::new(&url, &workspace_root, None);
             assert!(service.update_presence(Some(doc)).await.is_ok());
-            // Small delay between calls, well inside the 2 s throttle window
+            // Small delay between calls, well inside the throttle window
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
 
-        // Wait past the end of the throttle window
-        tokio::time::sleep(tokio::time::Duration::from_millis(2_500)).await;
+        tokio::time::sleep(past_throttle_window()).await;
 
         // Verify the final document stored in state (should be last one)
         let last_doc = state.last_document.lock().await;
@@ -638,8 +650,7 @@ mod tests {
         let doc2 = Document::new(&url2, &workspace_root, None);
         assert!(service.update_presence(Some(doc2.clone())).await.is_ok());
 
-        // Wait past the end of the throttle window
-        tokio::time::sleep(tokio::time::Duration::from_millis(2_500)).await;
+        tokio::time::sleep(past_throttle_window()).await;
 
         // Verify the last document stored should be doc2
         let last_document = state.last_document.lock().await;
@@ -977,12 +988,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_burst_sends_at_most_one_update_per_window_with_the_latest_last() {
         let state = Arc::new(AppState::new());
+        let throttle = PresenceConfig::default().update_throttle;
         let service = PresenceService::new(Arc::clone(&state), PresenceConfig::default());
         let start = Instant::now();
         let mut sends: Vec<(Duration, String)> = Vec::new();
 
-        // An event every 100 ms for 5 s, then 3 s of quiet.
-        for i in 0..80 {
+        // An event every 100 ms for 5 s, then quiet until the last window ends.
+        let quiet_ticks = u32::try_from(past_throttle_window().as_millis() / 100).unwrap();
+        for i in 0..50 + quiet_ticks {
             if i < 50 {
                 assert!(service
                     .update_presence(Some(test_doc(&format!("file{i}.rs"))))
@@ -1009,14 +1022,21 @@ mod tests {
         );
         for pair in sends.windows(2) {
             let gap = pair[1].0.saturating_sub(pair[0].0);
-            assert!(gap >= Duration::from_millis(1_900), "Sends {gap:?} apart");
+            assert!(
+                gap >= throttle.saturating_sub(Duration::from_millis(100)),
+                "Sends {gap:?} apart"
+            );
         }
         assert_eq!(
             sends.last().map(|(_, file)| file.as_str()),
             Some("file49.rs"),
             "The latest content goes out last"
         );
-        assert!(sends.len() <= 4, "At most one send per 2 s: {sends:?}");
+        let max_sends = 1 + Duration::from_secs(5).as_millis() / throttle.as_millis() + 1;
+        assert!(
+            sends.len() as u128 <= max_sends,
+            "At most one send per throttle window: {sends:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1028,7 +1048,7 @@ mod tests {
             .await
             .is_ok());
 
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        tokio::time::sleep(past_throttle_window()).await;
         assert!(service
             .update_presence(Some(test_doc("b.rs")))
             .await
