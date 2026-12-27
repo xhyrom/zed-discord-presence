@@ -231,7 +231,6 @@
   ".ejson": "manifest",
   ".edn": "manifest",
   ".eam.fs": "manifest",
-  ".qml": "manifest",
   ".qbs": "manifest",
   ".ston": "manifest",
   ".ttl": "manifest",
@@ -408,5 +407,7 @@
   "regex:\\.mojo$": "mojo",
   ".🔥": "mojo",
   ".zs": "zs",
-  ".slint": "slint"
+  ".slint": "slint",
+  ".h": "cpp",
+  ".qml": "qml"
 }
