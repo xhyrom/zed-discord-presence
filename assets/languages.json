@@ -407,7 +407,7 @@
   ".🔥": "mojo",
   ".zs": "zs",
   ".slint": "slint",
-  ".h": "h",
+  ".h": "header",
   "regex:\\.h(?:pp|xx|\\+\\+|h)$": "hpp",
   ".qml": "qml"
 
