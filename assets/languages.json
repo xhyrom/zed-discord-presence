@@ -90,7 +90,6 @@
   ".cos": "cosmo",
   ".⭐": "cosmo",
   "regex:\\.c[+px]{2}$|\\.cc$": "cpp",
-  "regex:\\.h[+px]{2}$": "cpp",
   "regex:\\.[it]pp$": "cpp",
   "regex:\\.(tcc|inl)$": "cpp",
   ".cats": "cpp",
@@ -408,6 +407,8 @@
   ".🔥": "mojo",
   ".zs": "zs",
   ".slint": "slint",
-  ".h": "cpp",
+  ".h": "h",
+  "regex:\\.h(?:pp|xx|\\+\\+|h)$": "hpp",
   ".qml": "qml"
+
 }
