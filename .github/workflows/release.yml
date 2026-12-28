@@ -85,6 +85,10 @@ jobs:
         run: ${{ matrix.bootstrap }}
 
       - name: build binary
+        env:
+          # Keep vendored C dependencies (libgit2) on the x86-64 baseline so
+          # release binaries run on CPUs without AVX.
+          CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64"
         run: ${{ matrix.binary }} build -p discord-presence-lsp --verbose --locked --release --target ${{ matrix.target }}
 
       - name: prepare for upload
