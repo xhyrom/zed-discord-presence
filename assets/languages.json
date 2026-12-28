@@ -90,7 +90,6 @@
   ".cos": "cosmo",
   ".⭐": "cosmo",
   "regex:\\.c[+px]{2}$|\\.cc$": "cpp",
-  "regex:\\.h[+px]{2}$": "cpp",
   "regex:\\.[it]pp$": "cpp",
   "regex:\\.(tcc|inl)$": "cpp",
   ".cats": "cpp",
@@ -231,7 +230,6 @@
   ".ejson": "manifest",
   ".edn": "manifest",
   ".eam.fs": "manifest",
-  ".qml": "manifest",
   ".qbs": "manifest",
   ".ston": "manifest",
   ".ttl": "manifest",
@@ -408,5 +406,9 @@
   "regex:\\.mojo$": "mojo",
   ".🔥": "mojo",
   ".zs": "zs",
-  ".slint": "slint"
+  ".slint": "slint",
+  ".h": "header",
+  "regex:\\.h(?:pp|xx|\\+\\+|h)$": "hpp",
+  ".qml": "qml"
+
 }
