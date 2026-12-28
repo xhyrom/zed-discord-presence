@@ -18,6 +18,7 @@
  */
 
 use crate::error::{PresenceError, Result};
+use std::ffi::OsStr;
 use std::path::Path;
 
 #[derive(Debug)]
@@ -35,15 +36,14 @@ impl WorkspaceService {
     }
 
     pub fn set_workspace(&mut self, workspace_path: &Path) -> Result<()> {
-        let name = workspace_path
-            .file_name()
-            .ok_or_else(|| PresenceError::Config("Invalid workspace path".to_string()))?
-            .to_str()
-            .ok_or_else(|| PresenceError::Config("Invalid workspace path encoding".to_string()))?;
-
         let path = workspace_path
             .to_str()
             .ok_or_else(|| PresenceError::Config("Invalid workspace path encoding".to_string()))?;
+
+        let name = workspace_path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_else(|| root_name(path));
 
         self.name = name.to_string();
         self.path = Some(path.to_string());
@@ -57,5 +57,52 @@ impl WorkspaceService {
 
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
+    }
+}
+
+/// Names a workspace that is a root and so has no file name: `repo` for the
+/// network share `\\server\repo`, `C:` for `C:\`, and `/` for `/`.
+fn root_name(path: &str) -> &str {
+    path.split(['/', '\\'])
+        .rfind(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_name(path: &str) -> String {
+        let mut workspace = WorkspaceService::new();
+        workspace.set_workspace(Path::new(path)).unwrap();
+        assert_eq!(workspace.path(), Some(path));
+        workspace.name().to_string()
+    }
+
+    #[test]
+    fn test_set_workspace_uses_directory_name() {
+        assert_eq!(workspace_name("/home/user/project"), "project");
+    }
+
+    #[test]
+    fn test_set_workspace_accepts_filesystem_root() {
+        assert_eq!(workspace_name("/"), "/");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_set_workspace_accepts_windows_roots() {
+        assert_eq!(workspace_name(r"\\192.168.0.199\repo"), "repo");
+        assert_eq!(workspace_name(r"\\192.168.0.199\repo\"), "repo");
+        assert_eq!(workspace_name(r"\\192.168.0.199\repo\project"), "project");
+        assert_eq!(workspace_name(r"C:\"), "C:");
+    }
+
+    #[test]
+    fn test_root_name() {
+        assert_eq!(root_name(r"\\192.168.0.199\repo"), "repo");
+        assert_eq!(root_name(r"\\192.168.0.199\repo\"), "repo");
+        assert_eq!(root_name(r"C:\"), "C:");
+        assert_eq!(root_name("/"), "/");
     }
 }
