@@ -20,6 +20,8 @@
   ".astro": "astro",
   ".astro.config.mjs": "astroconfig",
   "androidmanifest.xml": "android",
+  ".ay": "astry",
+  "astry.toml": "astry"
   ".bp": "android",
   "regex:^angular[^.]*\\.js$": "angular",
   ".ng": "angular",
